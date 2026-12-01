@@ -515,7 +515,9 @@ class ReaktoroTRInterface:
                 if not ok:
                     exit_line = _read_ipopt_exit(kwds["logfile"])
                     if exit_line:
-                        message = exit_line if not message else f"{message} ({exit_line})"
+                        message = (
+                            exit_line if not message else f"{message} ({exit_line})"
+                        )
             if log_file is not None:
                 try:
                     os.remove(log_file)
@@ -1321,7 +1323,9 @@ class ReaktoroTrustRegionSolver:
     solve(model, tee=True) shows the trust region iteration log, inner solver output is
     shown with ipopt_tee=True (solve keyword or trust region option)"""
 
-    def __init__(self, inner_solver=None, trust_region_options=None, solver_options=None):
+    def __init__(
+        self, inner_solver=None, trust_region_options=None, solver_options=None
+    ):
         self.inner_solver = inner_solver
         self.trust_region_options = trust_region_options
         self.solver_options = solver_options

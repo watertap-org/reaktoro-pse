@@ -318,7 +318,9 @@ def test_model_slack_weight_increase():
             assert interface.increase_model_slack_weight()
             weight *= opts.model_slack_weight_increase
             assert interface.model_slack_weight() == pytest.approx(weight)
-        assert interface.model_slack_weight() == pytest.approx(opts.model_slack_weight_max)
+        assert interface.model_slack_weight() == pytest.approx(
+            opts.model_slack_weight_max
+        )
         assert not interface.increase_model_slack_weight()
     finally:
         blk.disable_elastic()

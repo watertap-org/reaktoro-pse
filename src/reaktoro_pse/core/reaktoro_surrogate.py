@@ -611,7 +611,9 @@ class ReaktoroSurrogateBlockData(BlockData):
         """penalty weight of model slack (None if not in elastic mode)"""
         if not self.elastic_mode or "tr_model_slack_weight" not in self._elastic_names:
             return None
-        return float(value(self.component(self._elastic_names["tr_model_slack_weight"])))
+        return float(
+            value(self.component(self._elastic_names["tr_model_slack_weight"]))
+        )
 
     def set_model_slack_weight(self, weight):
         if self.elastic_mode and "tr_model_slack_weight" in self._elastic_names:
