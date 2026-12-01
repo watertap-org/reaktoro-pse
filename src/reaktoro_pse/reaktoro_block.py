@@ -35,6 +35,11 @@ from reaktoro_pse.core.reaktoro_coupled_solver import ReaktoroCoupledSolver
 from reaktoro_pse.parallel_tools.reaktoro_block_manager import ReaktoroBlockManager
 
 from reaktoro_pse.reaktoro_block_config.jacobian_options import JacobianOptions
+from reaktoro_pse.reaktoro_block_config.trust_region_options import (
+    BackendTypes,
+    TrustRegionOptions,
+    backend_config_value,
+)
 from reaktoro_pse.reaktoro_block_config.hessian_options import (
     HessianOptions,
     resolve_deprecated_hessian_options,
@@ -291,8 +296,15 @@ class ReaktoroBlockData(ProcessBlockData):
             default=None,
             domain=IsInstance((dict, IndexedVar)),
             description="Chemicals being added to reaktoro",
-            doc="""This should be a dictionary, or indexed var that defines type of chemical (key) and pyomo var that defines 
-            amount being added""",
+            doc="""This should be a dictionary, or indexed var that defines type of chemical (key) and pyomo var that defines
+            amount being added. Available by default: HCl, H2SO4, CaO, Ca(OH)2, Na2CO3, CO2, O2, NaOH, H, OH,
+            H2O_evaporation, others can be added with register_new_chemistry_modifiers.
+            O2 adds oxygen that fully dissolves into water (e.g. an aerator with known O2 transfer, or
+            pure O2 dosing), dissolved O2 leaving the block is then found from equilibrium (O2 consumed by
+            oxidation of Fe, Mn, etc.); with no gas phase, O2 is not stripped if water is supersaturated
+            (use O2_fugacity in system_state_modifier for equilibrium with air instead).
+            O2 dose (like any modifier) only changes the state when O is not left open, e.g.
+            in property block built after speciation (build_speciation_block=True)""",
         ),
     )
     CONFIG.declare(
@@ -361,6 +373,8 @@ class ReaktoroBlockData(ProcessBlockData):
             Build external reaktoro block and then pass them into this option. .""",
         ),
     )
+    CONFIG.declare("backend", backend_config_value())
+    CONFIG.declare("trust_region_options", TrustRegionOptions().get_dict())
     CONFIG.declare("jacobian_options", JacobianOptions().get_dict())
     CONFIG.declare("hessian_options", HessianOptions().get_dict())
     CONFIG.declare(
@@ -562,6 +576,17 @@ class ReaktoroBlockData(ProcessBlockData):
         config_eh_index = get_indexing(pH_state.Eh_indexed)
         config_pe = return_none_option(pH_state.pE)
         config_pe_index = get_indexing(pH_state.pE_indexed)
+        config_do = return_none_option(pH_state.dissolved_O2)
+        config_do_index = get_indexing(pH_state.dissolved_O2_indexed)
+        # O2 fugacity on property block built after speciation comes only from the
+        # state modifier (e.g. aeration in the process step), initial state O2 fugacity
+        # defines the redox state of the speciation block
+        if building_prop_block_after_speciation():
+            o2_fug_state = self.config.system_state_modifier
+        else:
+            o2_fug_state = self.config.system_state
+        config_o2_fug = o2_fug_state.O2_fugacity
+        config_o2_fug_index = get_indexing(o2_fug_state.O2_fugacity_indexed)
 
         # setup aqueous inputs
         aqueous_input_composition = self.config.aqueous_phase.composition
@@ -581,6 +606,10 @@ class ReaktoroBlockData(ProcessBlockData):
             pE_index=config_pe_index,
             Eh=config_eh,
             Eh_index=config_eh_index,
+            dissolved_O2=config_do,
+            dissolved_O2_index=config_do_index,
+            O2_fugacity=config_o2_fug,
+            O2_fugacity_index=config_o2_fug_index,
         )
 
         if building_prop_block_after_speciation():
@@ -1043,6 +1072,15 @@ class ReaktoroBlockData(ProcessBlockData):
             )
 
             if self.config.reaktoro_block_manager is not None:
+                manager_backend = self.config.reaktoro_block_manager.config.backend
+                if (
+                    self.config.backend != BackendTypes.graybox
+                    and self.config.backend != manager_backend
+                ):
+                    raise ValueError(
+                        f"ReaktoroBlock backend {self.config.backend} differs from "
+                        f"ReaktoroBlockManager backend {manager_backend}, set backend on the manager"
+                    )
                 if self.direct_coupling_mode:
                     managed_block = self.config.reaktoro_block_manager.register_block(
                         inputs=solver.input_specs,
@@ -1062,7 +1100,10 @@ class ReaktoroBlockData(ProcessBlockData):
                     )
                 block.managed_block = managed_block
             else:
-                block.rkt_block_builder.build_reaktoro_block()
+                block.rkt_block_builder.build_reaktoro_block(
+                    backend=self.config.backend,
+                    trust_region_options=self.config.trust_region_options,
+                )
 
     # TODO: Update to provide output location (e.g. StringIO)
     def display_jacobian_outputs(self):
