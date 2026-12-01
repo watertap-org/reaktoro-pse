@@ -27,6 +27,7 @@ from reaktoro_pse.core.util_classes.cyipopt_solver import (
 from reaktoro_pse.core.util_classes.trust_region_solver import (
     get_trust_region_stats,
     find_surrogate_blocks,
+    ReaktoroTRInterface,
 )
 from reaktoro_pse.reaktoro_block_config.trust_region_options import SurrogateTypes
 
@@ -87,6 +88,51 @@ def test_desal_trust_region(hess_type, surrogate):
     check_desal_results(m)
 
 
+def test_desal_trust_region_inner_solver_and_tee(capfd):
+    """subproblems use watertap ipopt (ma27), gray box options of calling cyipopt
+    solver are not passed on, tee shows only trust region log, ipopt_tee shows ipopt"""
+    from reaktoro_pse.core.util_classes.trust_region_solver import (
+        get_trust_region_inner_solver,
+    )
+
+    m = build_desal()
+    blk = surrogate_block(m)
+    solver = get_cyipopt_watertap_solver(limited_memory=True, max_iter=321)
+    inner = get_trust_region_inner_solver(
+        blk.trust_region_options, dict(solver.options)
+    )
+    assert inner.name == "ipopt-watertap"
+    assert inner.options["max_iter"] == 321
+    for opt in ("linear_solver", "hessian_approximation", "print_user_options"):
+        assert opt not in inner.options
+    assert not any(k.startswith("limited_memory_") for k in inner.options)
+
+    capfd.readouterr()
+    result = solver.solve(m, tee=True)
+    assert_optimal_termination(result)
+    check_desal_results(m)
+    out = capfd.readouterr().out
+    assert "theta" in out and "Trust region:" in out
+    assert "Ipopt" not in out and "EXIT:" not in out
+    # settings are shown before iteration log, inner solver options are listed
+    assert "Reaktoro trust region method" in out
+    assert out.index("globalization_strategy") < out.index("theta")
+    assert "max_iter                   = 321" in out
+    assert "param_filter_gamma_theta" in out and "funnel_param_eta" not in out
+    stats = get_trust_region_stats(result)
+    assert stats["inner_solver"] == "ipopt-watertap"
+    assert all(isinstance(i, int) for i in stats["inner_iterations"])
+
+    simple_desalination.initialize(m)
+    capfd.readouterr()
+    result = solver.solve(m, tee=False, ipopt_tee=True)
+    assert_optimal_termination(result)
+    out = capfd.readouterr().out
+    assert "EXIT:" in out
+    assert "Trust region:" not in out
+    assert "Reaktoro trust region method" not in out
+
+
 def test_desal_trust_region_stats_and_cleanup():
     m = build_desal()
     blk = surrogate_block(m)
@@ -111,6 +157,14 @@ def test_desal_trust_region_stats_and_cleanup():
     for key in ("feasibility", "trust_radius", "step_norm", "rejected"):
         assert key in stats["iterations"][0]
     assert "inner_status" in stats["iterations"][1]
+    # criticality measure is computed at accepted iterates once theta is small, and is
+    # small at the solution
+    chis = [
+        it["criticality"]
+        for it in stats["iterations"][1:]
+        if it.get("criticality") is not None
+    ]
+    assert chis and chis[-1] <= 1e-3
 
     # trust region components are removed, user objective restored
     assert not blk.elastic_mode
@@ -183,6 +237,97 @@ def test_reaktoro_failure_at_trial_point_rejects_step():
     assert stats["rejected_steps"] >= 1
     assert stats["iterations"][1]["rejected"]
     check_desal_results(m)
+
+
+@pytest.mark.parametrize("floor_type", ["additive", "clip"])
+def test_input_zero_floor(floor_type):
+    m = build_desal()
+    blk = surrogate_block(m)
+    opts = blk.trust_region_options
+    opts.input_zero_floor = 1e-6
+    opts.input_zero_floor_type = floor_type
+    a = blk.input_floor_values()
+    # log inputs (pH etc.) have no floor
+    assert np.all(a[blk._log_inputs] == 0)
+    i = int(np.argmax(a))
+    assert a[i] > 0
+    sf = blk.input_scaling()[i]
+    assert a[i] == pytest.approx(opts.input_zero_floor / (sf if sf > 0 else 1))
+    w = blk.input_values()
+    w[i] = 0.0
+    w_rkt, flat = blk.apply_input_floor(w)
+    has_floor = a > 0
+    assert w_rkt[i] == pytest.approx(a[i])
+    np.testing.assert_array_equal(w_rkt[~has_floor], w[~has_floor])
+    if floor_type == "additive":
+        # jacobian is unchanged, no kink at the floor
+        assert not flat.any()
+        np.testing.assert_allclose(w_rkt[has_floor], w[has_floor] + a[has_floor])
+    else:
+        assert flat[i]
+        above = w >= a
+        np.testing.assert_array_equal(w_rkt[above], w[above])
+        _, J = blk.evaluate_truth(w)
+        assert np.all(J[:, i] == 0)
+    opts.input_zero_floor = 0.0
+    w_rkt, flat = blk.apply_input_floor(w)
+    np.testing.assert_array_equal(w_rkt, w)
+    assert not flat.any()
+
+
+def test_adaptive_input_floor_columns():
+    m = build_desal()
+    blk = surrogate_block(m)
+    opts = blk.trust_region_options
+    opts.input_zero_floor = 1e-6
+    opts.input_zero_floor_type = "adaptive"
+    a = blk.input_floor_values()
+    i = int(np.argmax(a))
+    w = blk.input_values()
+    w[i] = 0.0
+    y, J = blk.evaluate_truth(w)
+    osf = blk.output_scaling()
+    osf[osf <= 0] = 1
+    scale = np.maximum(np.abs(y), 1 / osf)
+    # plausible column below floor is kept
+    J_small = J.copy()
+    J_small[:, i] = 0.5 * opts.input_zero_floor_jacobian_limit * scale / a[i]
+    assert not blk.implausible_trace_columns(w, y, J_small)[i]
+    # implausibly large column below floor is zeroed
+    J_big = J.copy()
+    J_big[0, i] = 10 * opts.input_zero_floor_jacobian_limit * scale[0] / a[i]
+    flat = blk.implausible_trace_columns(w, y, J_big)
+    assert flat[i]
+    # inputs above floor are never zeroed
+    w_above = blk.input_values()
+    w_above[i] = 2 * a[i]
+    assert not blk.implausible_trace_columns(w_above, y, J_big).any()
+
+
+def test_model_slack_weight_increase():
+    m = build_desal()
+    blk = surrogate_block(m)
+    opts = blk.trust_region_options
+    interface = ReaktoroTRInterface(m, [blk], None, opts)
+    assert interface.model_slack_weight() is None
+    blk.enable_elastic()
+    try:
+        assert interface.model_slack_weight() == pytest.approx(opts.model_slack_weight)
+        weight = opts.model_slack_weight
+        while weight * opts.model_slack_weight_increase <= opts.model_slack_weight_max:
+            assert interface.increase_model_slack_weight()
+            weight *= opts.model_slack_weight_increase
+            assert interface.model_slack_weight() == pytest.approx(weight)
+        assert interface.model_slack_weight() == pytest.approx(opts.model_slack_weight_max)
+        assert not interface.increase_model_slack_weight()
+    finally:
+        blk.disable_elastic()
+    # weight is reset when elastic components are rebuilt (next solve)
+    blk.enable_elastic()
+    try:
+        assert interface.model_slack_weight() == pytest.approx(opts.model_slack_weight)
+    finally:
+        blk.disable_elastic()
 
 
 @pytest.mark.parametrize("mode", ["fixed", "adaptive"])

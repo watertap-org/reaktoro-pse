@@ -53,6 +53,7 @@ from reaktoro_pse.core.util_classes.hessian_functions import (
 )
 from reaktoro_pse.reaktoro_block_config.trust_region_options import (
     SurrogateTypes,
+    SurrogateConstraintScaling,
     TrustRegionOptions,
     TrustRegionFormulations,
 )
@@ -92,6 +93,15 @@ def _input_key(name):
     if isinstance(name, tuple) and len(name) >= 2 and isinstance(name[0], int):
         return name[1] if len(name) == 2 else name[1:]
     return name
+
+
+def _output_type(name):
+    """output type of a surrogate output name, e.g. 'pH' for ('pH', None) or
+    (2, ('pH', None)) (manager aggregated outputs)"""
+    key = _input_key(name)
+    if isinstance(key, tuple) and len(key) > 0:
+        key = key[0]
+    return key
 
 
 @declare_custom_block(name="ReaktoroSurrogateBlock")
@@ -259,11 +269,82 @@ class ReaktoroSurrogateBlockData(BlockData):
         returns (outputs, jacobian), raises on reaktoro failure"""
         if w is None:
             w = self.input_values()
+        # inner solver can return inputs slightly outside their bounds (e.g. -1e-17
+        # for a trace species at lb 0), reaktoro fails on negative amounts
+        w = self.clip_to_bounds(w)
+        w_raw = w
+        w, flat = self.apply_input_floor(w)
         em = self.external_model
         em.set_input_values(w)
         outputs = np.array(em.evaluate_outputs(), dtype=float)
         jacobian = np.array(em.jacobian_matrix, dtype=float)
+        if self.trust_region_options.input_zero_floor_type == "adaptive":
+            flat = self.implausible_trace_columns(w_raw, outputs, jacobian)
+        if flat.any():
+            # clip floor: truth is flat below the floor, surrogate has to be as well
+            jacobian[:, flat] = 0.0
         return outputs, jacobian
+
+    def input_floor_values(self):
+        """unscaled input floor of each input, 0 for inputs without floor (log inputs,
+        inputs that can be negative, or floor disabled)"""
+        floor = float(self.trust_region_options.input_zero_floor or 0.0)
+        if floor <= 0:
+            return np.zeros(len(self._input_vars))
+        sf = self.input_scaling()
+        sf = np.where(sf > 0, sf, 1.0)
+        nonnegative = np.array(
+            [v.lb is not None and v.lb >= 0 for v in self._input_vars], dtype=bool
+        )
+        return np.where(self._log_inputs | ~nonnegative, 0.0, floor / sf)
+
+    def apply_input_floor(self, w):
+        """input floor (input_zero_floor) applied to inputs sent to reaktoro, returns
+        (inputs for reaktoro, mask of inputs whose jacobian columns are zero)
+        additive: w + a (jacobian unchanged, no kink)
+        clip: max(w, a) (flat below a)"""
+        w = np.array(w, dtype=float)
+        a = self.input_floor_values()
+        has_floor = a > 0
+        if self.trust_region_options.input_zero_floor_type == "clip":
+            flat = has_floor & (w < a)
+            w[flat] = a[flat]
+            return w, flat
+        w[has_floor] = w[has_floor] + a[has_floor]
+        return w, np.zeros(len(w), dtype=bool)
+
+    def implausible_trace_columns(self, w, outputs, jacobian):
+        """mask of inputs below their floor (w before floor) whose jacobian column is
+        implausibly large (adaptive floor): max_i |J_ij| a_j / max(|y_i|, 1/osf_i) >
+        input_zero_floor_jacobian_limit"""
+        a = self.input_floor_values()
+        below = (a > 0) & (np.asarray(w, dtype=float) < a)
+        if not below.any():
+            return below
+        osf = self.output_scaling()
+        osf[osf <= 0] = 1
+        out_scale = np.maximum(np.abs(outputs), 1 / osf)
+        rel = np.abs(jacobian[:, below]) * a[below] / out_scale[:, None]
+        rel = np.where(np.isfinite(rel), rel, np.inf)
+        limit = self.trust_region_options.input_zero_floor_jacobian_limit
+        flat = below.copy()
+        flat[below] = rel.max(axis=0) > limit
+        if flat.any():
+            _log.debug(
+                f"Adaptive input floor zeroed jacobian of trace inputs "
+                f"{[self._input_vars[j].name for j in np.where(flat)[0]]}"
+            )
+        return flat
+
+    def clip_to_bounds(self, w):
+        """inputs w clipped to bounds of input variables"""
+        w = np.array(w, dtype=float)
+        for i, v in enumerate(self._input_vars):
+            if v.lb is not None and w[i] < v.lb:
+                w[i] = v.lb
+            if v.ub is not None and w[i] > v.ub:
+                w[i] = v.ub
+        return w
 
     def set_expansion_point(self, w, outputs, jacobian, update_curvature=True):
         """set taylor model around w"""
@@ -315,14 +396,29 @@ class ReaktoroSurrogateBlockData(BlockData):
                 y[o] += f * value(self.B[o, i, j]) * d[i] * d[j]
         return y
 
-    def set_constraint_scaling(self):
-        """scale surrogate constraints the same way gray box output constraints are"""
-        try:
-            sf = self.external_model.get_output_constraint_scaling_factors()
-        except Exception:  # scaling not set up (block not initialized)
-            sf = None
+    def set_constraint_scaling(self, mode=None):
+        """scale surrogate constraints (trust region option surrogate_constraint_scaling)
+        - output: scaling factor of output variable (residual in output units)
+        - relative: 1/max(|y|, 1/output scaling factor) at current outputs (residual
+          relative to output magnitude, same units as feasibility theta and model slack)
+        - graybox: same as gray box output constraints (reaktoro jacobian scaling, for
+          variable_oi_scaling_* it is dominated by input with largest scaling factor,
+          e.g. trace species, which makes surrogate residuals invisible to ipopt)"""
+        if mode is None:
+            mode = self.trust_region_options.surrogate_constraint_scaling
+        sf = None
+        if mode == SurrogateConstraintScaling.graybox:
+            try:
+                sf = self.external_model.get_output_constraint_scaling_factors()
+            except Exception:  # scaling not set up (block not initialized)
+                sf = None
+        elif mode == SurrogateConstraintScaling.relative:
+            osf = self.output_scaling()
+            osf[osf <= 0] = 1
+            sf = 1 / np.maximum(np.abs(self.output_values()), 1 / osf)
         if sf is None:
             sf = self.output_scaling()
+            sf[sf <= 0] = 1
         for o in self._out_idx:
             iscale.set_scaling_factor(self.surrogate_eq[o], float(sf[o]))
 
@@ -408,10 +504,85 @@ class ReaktoroSurrogateBlockData(BlockData):
             self.out_slack[o].set_value(float(out_scale[o]) * (mp[o] - mn[o]))
         self.model_slack_enabled = False
         self._elastic_names = names
-        self._penalty_expr = sum(ep[i] + en[i] for i in self._in_idx) + sum(
-            mp[o] + mn[o] for o in self._out_idx
+        # model slack is cheaper than trust region gap (weight < 1), so free inputs stay
+        # within the trust region and slack absorbs the spec violation, forced inputs
+        # still move (no alternative)
+        names["tr_model_slack_weight"] = unique_component_name(
+            self, "tr_model_slack_weight"
         )
+        self.add_component(
+            names["tr_model_slack_weight"],
+            Param(
+                mutable=True, initialize=self.trust_region_options.model_slack_weight
+            ),
+        )
+        weight = self.component(names["tr_model_slack_weight"])
+        self._penalty_expr = sum(ep[i] + en[i] for i in self._in_idx) + (
+            weight * sum(mp[o] + mn[o] for o in self._out_idx)
+        )
+        out_gap = self._add_output_trust_region(names)
+        if out_gap is not None:
+            self._penalty_expr = self._penalty_expr + out_gap
         return self._penalty_expr
+
+    def _add_output_trust_region(self, names):
+        """elastic trust region on surrogate prediction (output - model slack) of outputs
+        of types in trust_region_options.output_trust_region:
+            -step*(radius + gn) <= prediction - y0 <= step*(radius + gp), gp, gn >= 0
+        gaps are penalized like input trust region gaps (a hard bound makes the
+        subproblem infeasible when flowsheet equations force inputs that move the
+        prediction), returns penalty expression or None"""
+        steps = dict(self.trust_region_options.output_trust_region or {})
+        bounded = {}
+        for o, name in enumerate(self._output_names):
+            key = _output_type(name)
+            if key in steps and steps[key] is not None and steps[key] > 0:
+                bounded[o] = float(steps[key])
+        self._bounded_outputs = bounded
+        if not bounded:
+            return None
+        for base in (
+            "tr_output_radius",
+            "tr_output_gap_pos",
+            "tr_output_gap_neg",
+            "tr_output_bound_up",
+            "tr_output_bound_lo",
+        ):
+            names[base] = unique_component_name(self, base)
+        idx = list(bounded)
+        self.add_component(names["tr_output_radius"], Param(mutable=True, initialize=1))
+        r = self.component(names["tr_output_radius"])
+        for base in ("tr_output_gap_pos", "tr_output_gap_neg"):
+            self.add_component(
+                names[base], Var(idx, initialize=0, domain=NonNegativeReals)
+            )
+        gp = self.component(names["tr_output_gap_pos"])
+        gn = self.component(names["tr_output_gap_neg"])
+
+        def _up(b, o):
+            pred = b._output_vars[o] - b.out_slack[o]
+            return (pred - b.y0[o]) / bounded[o] <= r + gp[o]
+
+        def _lo(b, o):
+            pred = b._output_vars[o] - b.out_slack[o]
+            return (pred - b.y0[o]) / bounded[o] >= -r - gn[o]
+
+        self.add_component(names["tr_output_bound_up"], Constraint(idx, rule=_up))
+        self.add_component(names["tr_output_bound_lo"], Constraint(idx, rule=_lo))
+        for o in idx:
+            iscale.set_scaling_factor(gp[o], 1)
+            iscale.set_scaling_factor(gn[o], 1)
+            for base in ("tr_output_bound_up", "tr_output_bound_lo"):
+                iscale.set_scaling_factor(self.component(names[base])[o], 1)
+        return sum(gp[o] + gn[o] for o in idx)
+
+    def output_trust_region_gap(self):
+        """sum of output trust region gaps (in units of output step)"""
+        if not self.elastic_mode or "tr_output_gap_pos" not in self._elastic_names:
+            return 0.0
+        gp = self.component(self._elastic_names["tr_output_gap_pos"])
+        gn = self.component(self._elastic_names["tr_output_gap_neg"])
+        return float(sum(value(gp[o]) + value(gn[o]) for o in self._bounded_outputs))
 
     def enable_model_slack(self, enable=True):
         """free (or fix at zero) elastic slack on surrogate equations"""
@@ -436,7 +607,26 @@ class ReaktoroSurrogateBlockData(BlockData):
         mn = self.component(self._elastic_names["tr_model_slack_neg"])
         return float(sum(abs(value(mp[o]) - value(mn[o])) for o in self._out_idx))
 
+    def model_slack_weight(self):
+        """penalty weight of model slack (None if not in elastic mode)"""
+        if not self.elastic_mode or "tr_model_slack_weight" not in self._elastic_names:
+            return None
+        return float(value(self.component(self._elastic_names["tr_model_slack_weight"])))
+
+    def set_model_slack_weight(self, weight):
+        if self.elastic_mode and "tr_model_slack_weight" in self._elastic_names:
+            self.component(self._elastic_names["tr_model_slack_weight"]).set_value(
+                float(weight)
+            )
+
+    def model_slack_values(self):
+        """slack term of each surrogate equation in output units (output = surrogate +
+        slack)"""
+        return np.array([value(self.out_slack[o]) for o in self._out_idx], dtype=float)
+
     def set_trust_radius(self, radius):
+        if "tr_output_radius" in self._elastic_names:
+            self.component(self._elastic_names["tr_output_radius"]).set_value(radius)
         s = self.component(self._elastic_names["tr_step"])
         for i in self._in_idx:
             s[i].setlb(-radius)
@@ -470,7 +660,7 @@ class ReaktoroSurrogateBlockData(BlockData):
         for i in self._in_idx:
             d = (w[i] - value(self.w0[i])) / value(self.h[i])
             gap += abs(d - value(s[i]))
-        return gap + self.model_slack()
+        return gap + self.model_slack() + self.output_trust_region_gap()
 
     def trusted_point(self):
         """inputs at which surrogate is evaluated in elastic mode"""

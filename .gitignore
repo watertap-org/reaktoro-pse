@@ -166,3 +166,6 @@ src/reaktoro_pse/copyright.txt
 
 # local benchmark scripts and results
 /dev/
+
+# local planning notes
+trust-region-plan.md

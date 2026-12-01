@@ -81,8 +81,11 @@ def get_cyipopt_watertap_solver(
 class ReaktoroSolverWrapper:
     """Wraps a pyomo solver, models with reaktoro trust region surrogates
     (ReaktoroBlock(backend="trust_region") or ReaktoroBlockManager(backend="trust_region"))
-    are solved with the trust region method using the wrapped solver for subproblems,
-    all other models are solved directly with the wrapped solver.
+    are solved with the trust region method, subproblems are solved with watertap ipopt
+    (trust region option inner_solver) using options of the wrapped solver, except gray
+    box specific ones (linear_solver, hessian_approximation, ..). solve(tee=True) shows
+    the trust region log, ipopt_tee=True shows the subproblem solver output.
+    All other models are solved directly with the wrapped solver.
     All attributes (options, available, ...) are those of the wrapped solver."""
 
     def __init__(self, solver):
@@ -101,8 +104,11 @@ class ReaktoroSolverWrapper:
         )
 
         if not find_surrogate_blocks(model):
+            kwds.pop("ipopt_tee", None)
             return self._solver.solve(model, *args, **kwds)
-        tr_solver = ReaktoroTrustRegionSolver(self._solver)
+        # trust region subproblems are algebraic, they are solved with watertap ipopt
+        # (ma27), options of this solver are passed on (except gray box specific ones)
+        tr_solver = ReaktoroTrustRegionSolver(solver_options=dict(self._solver.options))
         result = tr_solver.solve(model, *args, **kwds)
         self.__dict__["trust_region_stats"] = tr_solver.trust_region_stats
         return result
