@@ -12,11 +12,15 @@
 
 import pytest
 
-from reaktoro_pse.parallel_tools.reaktoro_block_manager import ReaktoroBlockManager
+from reaktoro_pse.parallel_tools.reaktoro_block_manager import (
+    ReaktoroBlockManager,
+    ReaktoroBlockManagerData,
+)
 
 from reaktoro_pse.reaktoro_block import ReaktoroBlock
 from reaktoro_pse.tests.test_reaktoro_block import (
     build_rkt_state_with_species,
+    build_rkt_state_with_species_and_mixing,
     add_simple_test_constraints,
 )
 from pyomo.environ import (
@@ -267,3 +271,84 @@ def test_species_amount_offset_with_manager(
         assert set(status["elements"].values()) == {"ok"}
     finally:
         m.reaktoro_manager.terminate_workers()
+
+
+def _add_mixing_block(m, blk, name, speciation):
+    kwargs = {}
+    if speciation:
+        blk.CaO = Var(["CaO"], initialize=0.001, units=pyunits.mol / pyunits.s)
+        blk.CaO.fix()
+        kwargs = {"chemistry_modifier": blk.CaO, "build_speciation_block": True}
+    blk.used_outputs = Var([("scalingTendency", "Calcite"), ("pH", None)], initialize=1)
+    setattr(
+        m,
+        name,
+        ReaktoroBlock(
+            aqueous_phase={
+                "composition": blk.composition,
+                "convert_to_rkt_species": True,
+            },
+            system_state={
+                "temperature": blk.temp,
+                "pressure": blk.pressure,
+                "pH": blk.pH,
+            },
+            database="PhreeqcDatabase",
+            database_file="pitzer.dat",
+            outputs=blk.used_outputs,
+            reaktoro_block_manager=m.reaktoro_manager,
+            **kwargs,
+        ),
+    )
+
+
+@pytest.mark.parametrize("speciation_block_first", [True, False])
+def test_blocks_with_and_without_speciation_block(
+    build_rkt_state_with_species_and_mixing, speciation_block_first
+):
+    """speciation block keys are tuples, ('s_0', 'H2O'), others strings, 'H2O', the
+    shared gray box names have to have the same dimension for the pyomo index set"""
+    m = build_rkt_state_with_species_and_mixing
+    m.reaktoro_manager = ReaktoroBlockManager()
+    # order of blocks to verify flipping them does not break new tuple names
+    blocks = [(m.comp_a, "block_a", True), (m.comp_b, "block_b", False)]
+    if not speciation_block_first:
+        blocks.reverse()
+    for blk, name, speciation in blocks:
+        _add_mixing_block(m, blk, name, speciation)
+    try:
+        m.reaktoro_manager.build_reaktoro_blocks()
+        m.reaktoro_manager.initialize()
+        gray_box = m.reaktoro_manager.reaktoro_model
+        assert len({len(n) for n in gray_box.inputs.index_set()}) == 1
+        assert len({len(n) for n in gray_box.outputs.index_set()}) == 1
+        cy_solver = get_cyipopt_watertap_solver()
+        cy_solver.options["max_iter"] = 30
+        m.comp_a.pH.unfix()
+        m.comp_a.used_outputs[("scalingTendency", "Calcite")].fix(5)
+        result = cy_solver.solve(m, tee=True)
+        assert_optimal_termination(result)
+        # same as test_blockBuild_with_speciation_block (single managed block)
+        assert (
+            pytest.approx(m.comp_a.used_outputs[("pH", None)].value, 1e-3) == 6.7496301
+        )
+        assert pytest.approx(m.comp_a.pH.value, 1e-3) == 6.401
+        assert pytest.approx(m.comp_b.used_outputs[("pH", None)].value, 1e-6) == 7
+    finally:
+        m.reaktoro_manager.terminate_workers()
+
+
+def test_normalize_pyomo_names():
+    normalize = ReaktoroBlockManagerData.normalize_pyomo_names
+    # uniform keys keep the names pyomo would create
+    assert normalize([(0, "H2O"), (1, "pH")]) == {
+        (0, "H2O"): (0, "H2O"),
+        (1, "pH"): (1, "pH"),
+    }
+    assert normalize([(0, ("s_0", "H2O"))]) == {(0, ("s_0", "H2O")): (0, "s_0", "H2O")}
+    # mixed keys are padded with None after the block index
+    assert normalize([(0, ("s_0", "H2O")), (1, "H2O")]) == {
+        (0, ("s_0", "H2O")): (0, "s_0", "H2O"),
+        (1, "H2O"): (1, None, "H2O"),
+    }
+    assert normalize([]) == {}

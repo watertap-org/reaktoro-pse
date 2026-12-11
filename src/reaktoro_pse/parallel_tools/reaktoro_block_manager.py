@@ -350,15 +350,46 @@ class ReaktoroBlockManagerData(ProcessBlockData):
         if self.config.use_parallel_mode:
             self.parallel_manager.start_workers()
 
+    @staticmethod
+    def normalize_pyomo_names(keys):
+        """Returns {(block index, key): gray box var name}, all names have the same length.
+
+        Pyomo flattens nested tuples and requires all indexes of a set to have the
+        same length. A block without a speciation block has string keys, (1, 'H2O'),
+        a block with a speciation block has tuple keys, (0, ('s_0', 'H2O')) which
+        pyomo turns into (0, 's_0', 'H2O'). Shorter names are padded with None after
+        the block index, (1, None, 'H2O'). If all keys have the same length the names
+        are the same as the ones pyomo would create, so existing models are unchanged.
+        """
+
+        def flatten(key):
+            if isinstance(key, tuple):
+                return tuple(part for sub_key in key for part in flatten(sub_key))
+            return (key,)
+
+        # finb longest tuple
+        flat_keys = {(block_idx, key): flatten(key) for block_idx, key in keys}
+        name_length = max((len(flat) for flat in flat_keys.values()), default=0)
+        # generate new name list with padding
+        names = {}
+        for (block_idx, key), flat_key in flat_keys.items():
+            padding = (None,) * (name_length - len(flat_key))
+            names[(block_idx, key)] = (block_idx,) + padding + flat_key
+        return names
+
     def build_reaktoro_blocks(self):
         self.aggregate_inputs_and_outputs()
         external_model = ReaktoroGrayBox()
         resolve_deprecated_hessian_options(self.config.hessian_options)
+        input_names = self.normalize_pyomo_names(self.aggregate_solver_state.inputs)
+        output_names = self.normalize_pyomo_names(self.aggregate_solver_state.outputs)
         external_model.configure(
             self.aggregate_solver_state,
             inputs=self.aggregate_solver_state.inputs,
             input_dict=self.aggregate_solver_state.input_dict,
             outputs=self.aggregate_solver_state.outputs,
+            input_names=list(input_names.values()),
+            output_names=list(output_names.values()),
             hessian_type=self.config.hessian_options.hessian_type,
             quasi_newton_initialization_type=self.config.hessian_options.quasi_newton_initialization_type,
             quasi_newton_init_min_value=self.config.hessian_options.quasi_newton_init_min_value,
@@ -375,15 +406,17 @@ class ReaktoroBlockManagerData(ProcessBlockData):
             hessian_support=self.aggregate_solver_state.get_hessian_support(),
         )
         self.reaktoro_model = ExternalGreyBoxBlock(external_model=external_model)
+        inputs = {k: self.reaktoro_model.inputs[n] for k, n in input_names.items()}
+        outputs = {k: self.reaktoro_model.outputs[n] for k, n in output_names.items()}
         for block_idx, block in enumerate(self.registered_blocks):
             pseudo_gray_box_model = PseudoGrayBox(external_model, block_idx)
             pseudo_gray_box_model.register_input(
-                self.reaktoro_model.inputs,
+                inputs,
                 block.inputs.rkt_inputs.keys(),
                 block_idx,
             )
             pseudo_gray_box_model.register_output(
-                self.reaktoro_model.outputs,
+                outputs,
                 block.outputs.rkt_outputs.keys(),
                 block_idx,
             )
