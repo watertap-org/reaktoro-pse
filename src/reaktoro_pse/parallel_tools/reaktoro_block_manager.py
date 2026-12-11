@@ -361,15 +361,17 @@ class ReaktoroBlockManagerData(ProcessBlockData):
         the block index, (1, None, 'H2O'). If all keys have the same length the names
         are the same as the ones pyomo would create, so existing models are unchanged.
         """
+
         def flatten(key):
             if isinstance(key, tuple):
                 return tuple(part for sub_key in key for part in flatten(sub_key))
             return (key,)
+
         # finb longest tuple
         flat_keys = {(block_idx, key): flatten(key) for block_idx, key in keys}
         name_length = max((len(flat) for flat in flat_keys.values()), default=0)
         # generate new name list with padding
-        names = {}        
+        names = {}
         for (block_idx, key), flat_key in flat_keys.items():
             padding = (None,) * (name_length - len(flat_key))
             names[(block_idx, key)] = (block_idx,) + padding + flat_key
