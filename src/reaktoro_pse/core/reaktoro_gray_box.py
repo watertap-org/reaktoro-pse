@@ -80,15 +80,33 @@ class ReaktoroGrayBox(ExternalGreyBoxModel):
         quasi_newton_norm_cap=HESSIAN_DEFAULTS["quasi_newton_norm_cap"],
         hessian_input_scaling=HESSIAN_DEFAULTS["hessian_input_scaling"],
         hessian_support=None,
+        input_names=None,
+        output_names=None,
     ):
         """configure gray box
 
         Args:
+            reaktoro_solver: solver object used to evaluate outputs and jacobian
+            inputs: list of input keys (order of gray box inputs), None uses
+                reaktoro_solver inputs
+            input_dict: input key -> input object, provides input bounds, None uses
+                reaktoro_solver inputs
+            outputs: list of output keys (order of gray box outputs), None uses
+                reaktoro_solver outputs
             hessian_type: if None, all hessian options are taken from reaktoro_solver
-            hessian_support: list (one per output) of input indexes the output
-                depends on, None means all inputs
+            quasi_newton_initialization_type, quasi_newton_init_min_value,
+            quasi_newton_init_max_value, quasi_newton_init_const_value, lbfgs_memory,
+            quasi_newton_epsilon, sr1_skip_tolerance, quasi_newton_update_cap,
+            quasi_newton_norm_cap: quasi-Newton hessian options (see HessianOptions),
+                only used if hessian_type is not None
             hessian_input_scaling: if True, quasi-Newton updates are done in
                 inputs scaled by the scaling factors of the gray box input variables
+            hessian_support: list (one per output) of input indexes the output
+                depends on, None means all inputs
+            input_names: pyomo input variable names (same order as inputs),
+                None uses inputs
+            output_names: pyomo output variable names (same order as outputs),
+                None uses outputs
         """
         # assign a Reaktoro state object to instance
         self.reaktoro_solver = reaktoro_solver
@@ -132,6 +150,8 @@ class ReaktoroGrayBox(ExternalGreyBoxModel):
             self.outputs = list(reaktoro_solver.output_specs.rkt_outputs.keys())
         else:
             self.outputs = outputs
+        self._input_names = input_names or self.inputs
+        self._output_names = output_names or self.outputs
         self._outputs_dual_multipliers = np.ones(len(self.outputs))
         # species amount outputs that are floored before they are returned to Ipopt,
         # output index -> (user pyomo var, scaled offset, offset type)
@@ -163,11 +183,11 @@ class ReaktoroGrayBox(ExternalGreyBoxModel):
     # standard Grey Box functions
     def input_names(self):
         # get input names (required by Grey Box)
-        return self.inputs
+        return self._input_names
 
     def output_names(self):
         # get output names (not required, but helpful)
-        return self.outputs
+        return self._output_names
 
     def set_input_values(self, input_values):
         # set input values from Pyomo as inputs to External Model (required by Grey Box)
@@ -181,12 +201,12 @@ class ReaktoroGrayBox(ExternalGreyBoxModel):
             if block.local_name == "inputs":
                 # keep reference for reading input scaling factors later
                 self._input_vars = block
-                for var in self.inputs:
-                    block[var].value = 1  # self.input_dict[var].get_pyomo_var_value()
-                    block[var].setlb(self.input_dict[var].get_lower_bound())
-                    block[var].setub(self.input_dict[var].get_upper_bound())
+                for name, var in zip(self._input_names, self.inputs):
+                    block[name].value = 1  # self.input_dict[var].get_pyomo_var_value()
+                    block[name].setlb(self.input_dict[var].get_lower_bound())
+                    block[name].setub(self.input_dict[var].get_upper_bound())
             elif block.local_name == "outputs":
-                for prop in self.outputs:
+                for prop in self._output_names:
                     block[prop].setlb(None)
                     block[prop].setub(None)
                     block[prop].value = 0.1
@@ -288,8 +308,8 @@ class ReaktoroGrayBox(ExternalGreyBoxModel):
             return np.ones(len(self.inputs))
         return np.array(
             [
-                iscale.get_scaling_factor(self._input_vars[var], default=1)
-                for var in self.inputs
+                iscale.get_scaling_factor(self._input_vars[name], default=1)
+                for name in self._input_names
             ],
             dtype=float,
         )
